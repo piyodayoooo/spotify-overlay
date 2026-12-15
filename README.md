@@ -1,5 +1,5 @@
 # Spotify Overlay
-ソースコードは最新より古いです参考にしたい人は見てください
+ソースコードは最新より古いですが参考にしたい人は見てください
 
-how to use
-https://youtu.be/vGsSEl6RnM4
+## How to use
+[![How to use](https://img.youtube.com/vi/vGsSEl6RnM4/maxresdefault.jpg)](https://youtu.be/vGsSEl6RnM4)
