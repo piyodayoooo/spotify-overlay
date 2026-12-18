@@ -29,15 +29,41 @@ class Animation {
 public:
     float current = 0.0f;
     float target = 0.0f;
+    float velocity = 0.0f;
     float speed = 0.04f;
 
     void set(float t) { target = t; }
-    void setImmediate(float t) { current = target = t; }
+    void setImmediate(float t) { current = target = t; velocity = 0.0f; }
+
+    bool isSettled(float eps = 0.001f) const {
+        return std::abs(target - current) < eps && std::abs(velocity) < eps;
+    }
 
     void update(float dt = 0.0166f) {
         float factor = 1.0f - std::exp(-speed * 60.0f * dt);
         current += (target - current) * factor;
+        velocity = 0.0f;
         if (std::abs(target - current) < 0.001f) current = target;
+    }
+
+    void updateSpring(float dt, float stiffness, float damping, bool usePhysics) {
+        if (!usePhysics) {
+            update(dt);
+            return;
+        }
+        float remaining = (dt > 0.05f) ? 0.05f : (dt < 0.0001f ? 0.0001f : dt);
+        while (remaining > 0.0001f) {
+            float step = (remaining > 0.004f) ? 0.004f : remaining;
+            float force = -stiffness * (current - target);
+            float dampForce = -damping * velocity;
+            velocity += (force + dampForce) * step;
+            current += velocity * step;
+            remaining -= step;
+        }
+        if (isSettled(0.0008f)) {
+            current = target;
+            velocity = 0.0f;
+        }
     }
 };
 

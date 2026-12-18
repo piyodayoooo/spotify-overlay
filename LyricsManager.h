@@ -7,18 +7,46 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include <mutex>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+
+extern bool g_physics_motion;
 
 class MgrRollingDigitAnimation {
 public:
     float current = 0.0f;
     float target = 0.0f;
-    float speed = 0.06f;
+    float velocity = 0.0f;
+    float speed = 0.02f;
     void setTarget(float t) { target = t; }
-    void setImmediate(float t) { current = target = t; }
-    void update() { current += (std::abs(target - current) > 10.0f) ? (target - current) : (target - current) * speed; }
+    void setImmediate(float t) { current = target = t; velocity = 0.0f; }
+    void update(float dt = 0.01f) {
+        if (std::abs(target - current) > 10.0f) {
+            current = target;
+            velocity = 0.0f;
+            return;
+        }
+        if (!g_physics_motion) {
+            current += (target - current) * speed;
+            velocity = 0.0f;
+            return;
+        }
+        float remaining = (dt > 0.05f) ? 0.05f : dt;
+        while (remaining > 0.0001f) {
+            float step = (remaining > 0.004f) ? 0.004f : remaining;
+            float force = -145.0f * (current - target);
+            float damp = -8.2f * velocity;
+            velocity += (force + damp) * step;
+            current += velocity * step;
+            remaining -= step;
+        }
+        if (std::abs(target - current) < 0.0008f && std::abs(velocity) < 0.0008f) {
+            current = target;
+            velocity = 0.0f;
+        }
+    }
 };
 
 class MgrRollingTimeRenderer {
@@ -78,6 +106,8 @@ public:
     static void ToggleWindow();
     static bool IsOpen();
     static void UpdateTheme(D2D1_COLOR_F bg, D2D1_COLOR_F text, D2D1_COLOR_F accent);
+    static void UpdateMultiAccent(bool enabled, float rotationDeg, const std::vector<D2D1_COLOR_F>& colors);
+    static void UpdateGlowSettings(int quality, float saturation);
 
     static bool PopRefetchRequest(std::wstring& outTrackName, std::wstring& outArtistName, bool& outIsUnknown);
     static void Refresh();
@@ -137,6 +167,13 @@ private:
     static D2D1_COLOR_F s_targetAccentColor;
     static D2D1_COLOR_F s_currentAccentColor;
 
+    static std::mutex s_multiMtx;
+    static bool s_multiAccentEnabled;
+    static float s_multiAccentRotation;
+    static float s_multiAccentPhase;
+    static std::vector<D2D1_COLOR_F> s_multiAccentTargets;
+    static std::vector<D2D1_COLOR_F> s_multiAccentCurrent;
+
     static bool s_isEditing;
     static float s_editModeAlpha;
     static float s_editScrollOffset;
@@ -160,6 +197,7 @@ private:
     static Microsoft::WRL::ComPtr<ID2D1Factory> s_pD2DFactory;
     static Microsoft::WRL::ComPtr<IDWriteFactory> s_pDWriteFactory;
     static Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> s_pRenderTarget;
+    static Microsoft::WRL::ComPtr<IDWriteRenderingParams> s_pSmoothTextParams;
 
     static Microsoft::WRL::ComPtr<IDWriteTextFormat> s_pFontList;
     static Microsoft::WRL::ComPtr<IDWriteTextFormat> s_pFontListBold;

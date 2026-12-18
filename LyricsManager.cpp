@@ -1,4 +1,5 @@
 #include "LyricsManager.h"
+#include "DeepGlowEngine.h"
 #include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <chrono>
 #include <mmsystem.h>
 
 #pragma comment(lib, "winmm.lib")
@@ -22,6 +24,8 @@ static float s_targetX = 0.0f;
 static float s_targetY = 0.0f;
 
 static bool s_themeDirty = false;
+static int s_mgrGlowQuality = 1;
+static float s_mgrGlowSaturation = 0.30f;
 static float s_listVisualAlpha = 1.0f;
 static float s_listTargetAlpha = 1.0f;
 static float s_targetXOffset = 0.0f;
@@ -75,6 +79,14 @@ D2D1_COLOR_F LyricsManager::s_accentColor = D2D1::ColorF(29.0f / 255.0f, 185.0f 
 D2D1_COLOR_F LyricsManager::s_targetAccentColor = D2D1::ColorF(29.0f / 255.0f, 185.0f / 255.0f, 84.0f / 255.0f, 1.0f);
 D2D1_COLOR_F LyricsManager::s_currentAccentColor = D2D1::ColorF(29.0f / 255.0f, 185.0f / 255.0f, 84.0f / 255.0f, 1.0f);
 
+std::mutex LyricsManager::s_multiMtx;
+bool LyricsManager::s_multiAccentEnabled = false;
+float LyricsManager::s_multiAccentRotation = 0.0f;
+float LyricsManager::s_multiAccentPhase = 0.0f;
+std::vector<D2D1_COLOR_F> LyricsManager::s_multiAccentTargets;
+std::vector<D2D1_COLOR_F> LyricsManager::s_multiAccentCurrent;
+static std::chrono::steady_clock::time_point s_lastMultiTick = std::chrono::steady_clock::now();
+
 bool LyricsManager::s_isEditing = false;
 float LyricsManager::s_editModeAlpha = 0.0f;
 float LyricsManager::s_editScrollOffset = 0.0f;
@@ -99,6 +111,7 @@ MgrRollingTimeRenderer LyricsManager::s_totalTimeRenderer;
 Microsoft::WRL::ComPtr<ID2D1Factory> LyricsManager::s_pD2DFactory;
 Microsoft::WRL::ComPtr<IDWriteFactory> LyricsManager::s_pDWriteFactory;
 Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> LyricsManager::s_pRenderTarget;
+Microsoft::WRL::ComPtr<IDWriteRenderingParams> LyricsManager::s_pSmoothTextParams;
 
 Microsoft::WRL::ComPtr<IDWriteTextFormat> LyricsManager::s_pFontList;
 Microsoft::WRL::ComPtr<IDWriteTextFormat> LyricsManager::s_pFontListBold;
@@ -156,6 +169,14 @@ void LyricsManager::Initialize(HINSTANCE hInstance, HWND hParent, const std::wst
         D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         0.0f, 0.0f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_FEATURE_LEVEL_DEFAULT);
     s_pD2DFactory->CreateDCRenderTarget(&props, s_pRenderTarget.GetAddressOf());
+    if (s_pDWriteFactory) {
+        s_pDWriteFactory->CreateCustomRenderingParams(
+            1.8f, 0.5f, 0.0f, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+            s_pSmoothTextParams.GetAddressOf());
+    }
+    if (s_pRenderTarget && s_pSmoothTextParams) {
+        s_pRenderTarget->SetTextRenderingParams(s_pSmoothTextParams.Get());
+    }
 
     s_pDWriteFactory->CreateTextFormat(L"Yu Gothic UI", NULL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"ja-jp", &s_pFontList);
     s_pDWriteFactory->CreateTextFormat(L"Yu Gothic UI", NULL, DWRITE_FONT_WEIGHT_HEAVY, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"ja-jp", &s_pFontListBold);
@@ -187,6 +208,38 @@ void LyricsManager::UpdateTheme(D2D1_COLOR_F bg, D2D1_COLOR_F text, D2D1_COLOR_F
     s_bgColor = bg;
     s_textColor = text;
     s_targetAccentColor = accent;
+}
+
+void LyricsManager::UpdateMultiAccent(bool enabled, float rotationDeg, const std::vector<D2D1_COLOR_F>& colors) {
+    std::lock_guard<std::mutex> lk(s_multiMtx);
+    bool changed = (s_multiAccentEnabled != enabled) || (std::abs(s_multiAccentRotation - rotationDeg) > 0.05f) ||
+        (s_multiAccentTargets.size() != colors.size());
+    if (!changed) {
+        for (size_t i = 0; i < colors.size(); ++i) {
+            if (std::abs(s_multiAccentTargets[i].r - colors[i].r) > 0.002f ||
+                std::abs(s_multiAccentTargets[i].g - colors[i].g) > 0.002f ||
+                std::abs(s_multiAccentTargets[i].b - colors[i].b) > 0.002f) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        s_multiAccentEnabled = enabled;
+        s_multiAccentRotation = rotationDeg;
+        s_multiAccentTargets = colors;
+        s_themeDirty = true;
+    }
+}
+
+void LyricsManager::UpdateGlowSettings(int quality, float saturation) {
+    int nq = std::clamp(quality, 0, 3);
+    float ns = std::clamp(saturation, 0.0f, 1.0f);
+    if (nq != s_mgrGlowQuality || std::abs(ns - s_mgrGlowSaturation) > 0.005f) {
+        s_mgrGlowQuality = nq;
+        s_mgrGlowSaturation = ns;
+        s_themeDirty = true;
+    }
 }
 
 void LyricsManager::SetStatus(const std::wstring& msg) {
@@ -541,11 +594,11 @@ void LyricsManager::DrawRollingTime(MgrRollingTimeRenderer& timer, ID2D1Brush* p
         std::wstring n2 = std::to_wstring(num2);
 
         D2D1_RECT_F r1 = D2D1::RectF(dx, startY - off * digitH, dx + digitW, startY + digitH - off * digitH);
-        s_pRenderTarget->DrawTextW(n1.c_str(), (UINT32)n1.length(), s_pFontDigit.Get(), &r1, pBrush);
+        s_pRenderTarget->DrawTextW(n1.c_str(), (UINT32)n1.length(), s_pFontDigit.Get(), &r1, pBrush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 
         if (off > 0.005f) {
             D2D1_RECT_F r2 = D2D1::RectF(dx, startY + digitH - off * digitH, dx + digitW, startY + digitH * 2.0f - off * digitH);
-            s_pRenderTarget->DrawTextW(n2.c_str(), (UINT32)n2.length(), s_pFontDigit.Get(), &r2, pBrush);
+            s_pRenderTarget->DrawTextW(n2.c_str(), (UINT32)n2.length(), s_pFontDigit.Get(), &r2, pBrush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
         }
 
         s_pRenderTarget->PopAxisAlignedClip();
@@ -555,7 +608,7 @@ void LyricsManager::DrawRollingTime(MgrRollingTimeRenderer& timer, ID2D1Brush* p
     renderDigit(timer.m2, startX + digitW, 10);
 
     D2D1_RECT_F colonRect = D2D1::RectF(startX + digitW * 2.0f, startY, startX + digitW * 2.6f, startY + digitH);
-    s_pRenderTarget->DrawTextW(L":", 1, s_pFontDigit.Get(), &colonRect, pBrush);
+    s_pRenderTarget->DrawTextW(L":", 1, s_pFontDigit.Get(), &colonRect, pBrush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 
     renderDigit(timer.s1, startX + digitW * 2.6f, 6);
     renderDigit(timer.s2, startX + digitW * 3.6f, 10);
@@ -572,17 +625,27 @@ namespace {
     };
     static std::vector<std::shared_ptr<MgrGlowCacheItem>> s_mgrGlowCaches;
     static BYTE s_mgrLastR = 0, s_mgrLastG = 0, s_mgrLastB = 0;
+    static int s_mgrLastQuality = -1;
+    static float s_mgrLastSat = -1.0f;
 
     ID2D1Bitmap* GetOrCreateMgrDeepGlowBitmap(
+        ID2D1Factory* d2dFactory,
         ID2D1RenderTarget* target, IDWriteFactory* writeFactory,
         const std::wstring& text, IDWriteTextFormat* font,
-        float w, float h, BYTE gr, BYTE gg, BYTE gb)
+        float w, float h, BYTE gr, BYTE gg, BYTE gb,
+        D2D1_COLOR_F bgCol)
     {
+        if (s_mgrGlowQuality == 0 || !target || !writeFactory || !font || text.empty() || w <= 1.0f || h <= 1.0f) return nullptr;
+
         if (std::abs((int)gr - (int)s_mgrLastR) > 3 ||
             std::abs((int)gg - (int)s_mgrLastG) > 3 ||
-            std::abs((int)gb - (int)s_mgrLastB) > 3) {
+            std::abs((int)gb - (int)s_mgrLastB) > 3 ||
+            s_mgrGlowQuality != s_mgrLastQuality ||
+            std::abs(s_mgrGlowSaturation - s_mgrLastSat) > 0.005f) {
             s_mgrGlowCaches.clear();
             s_mgrLastR = gr; s_mgrLastG = gg; s_mgrLastB = gb;
+            s_mgrLastQuality = s_mgrGlowQuality;
+            s_mgrLastSat = s_mgrGlowSaturation;
         }
 
         for (auto& item : s_mgrGlowCaches) {
@@ -608,6 +671,104 @@ namespace {
         float pad = 48.0f;
         float cacheW = w + pad * 2.0f;
         float cacheH = h + pad * 2.0f;
+
+        if (s_mgrGlowQuality == 2 || s_mgrGlowQuality == 3) {
+            int ibW = std::max(4, static_cast<int>(std::ceil(cacheW)));
+            int ibH = std::max(4, static_cast<int>(std::ceil(cacheH)));
+
+            HDC hdcScr = GetDC(nullptr);
+            HDC hdcTmp = CreateCompatibleDC(hdcScr);
+            ReleaseDC(nullptr, hdcScr);
+            if (!hdcTmp) return nullptr;
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = ibW;
+            bmi.bmiHeader.biHeight = -ibH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* pSrcBits = nullptr;
+            HBITMAP hBmp = CreateDIBSection(hdcTmp, &bmi, DIB_RGB_COLORS, &pSrcBits, nullptr, 0);
+            if (!hBmp || !pSrcBits) {
+                if (hBmp) DeleteObject(hBmp);
+                DeleteDC(hdcTmp);
+                return nullptr;
+            }
+            HBITMAP hOld = static_cast<HBITMAP>(SelectObject(hdcTmp, hBmp));
+            memset(pSrcBits, 0, static_cast<size_t>(ibW) * static_cast<size_t>(ibH) * 4);
+
+            D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> pTmpRT;
+            if (d2dFactory && SUCCEEDED(d2dFactory->CreateDCRenderTarget(&rtProps, &pTmpRT)) && pTmpRT) {
+                RECT rc = { 0, 0, ibW, ibH };
+                if (SUCCEEDED(pTmpRT->BindDC(hdcTmp, &rc))) {
+                    pTmpRT->BeginDraw();
+                    pTmpRT->Clear(D2D1::ColorF(0, 0, 0, 0));
+                    pTmpRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    Microsoft::WRL::ComPtr<IDWriteTextLayout> pLayout;
+                    writeFactory->CreateTextLayout(text.c_str(), (UINT32)text.length(), font, w, h, &pLayout);
+                    if (pLayout) {
+                        pLayout->SetTextAlignment(font->GetTextAlignment());
+                        pLayout->SetParagraphAlignment(font->GetParagraphAlignment());
+                        pLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> baseBrush;
+                        pTmpRT->CreateSolidColorBrush(D2D1::ColorF(gr / 255.0f, gg / 255.0f, gb / 255.0f, 1.0f), &baseBrush);
+                        if (baseBrush) pTmpRT->DrawTextLayout(D2D1::Point2F(pad, pad), pLayout.Get(), baseBrush.Get());
+                    }
+                    pTmpRT->EndDraw();
+                }
+            }
+            GdiFlush();
+
+            DeepGlowEngine::GlowParams gp{};
+            gp.radius = 28.0f;
+            gp.exposure = 1.60f;
+            gp.threshold = 0.0f;
+            gp.thresholdSmooth = 0.12f;
+            gp.falloff = 0.80f;
+            gp.highlightRollOff = 0.45f;
+            gp.coreColorPreserve = 0.52f;
+            gp.useAlphaForText = true;
+            gp.glowOnly = true;
+            gp.fastHalfRes = false;
+            gp.unmultAlpha = true;
+
+            bool isWhiteMask = (gr == 255 && gg == 255 && gb == 255);
+            if (isWhiteMask) {
+                gp.preSaturation = 1.0f;
+                gp.postSaturation = 1.0f;
+                gp.glowSaturation = 1.0f;
+                gp.tintStrength = 0.0f;
+                gp.haloTintStrength = 0.0f;
+            }
+            else {
+                DeepGlowEngine::ConfigureSaturation(gp, s_mgrGlowSaturation, gr / 255.0f, gg / 255.0f, gb / 255.0f, bgCol.r, bgCol.g, bgCol.b);
+            }
+
+            std::vector<uint8_t> outBgra(static_cast<size_t>(ibW) * static_cast<size_t>(ibH) * 4, 0);
+            bool ok = (s_mgrGlowQuality == 3)
+                ? DeepGlowEngine::RenderOfxBGRA(static_cast<const uint8_t*>(pSrcBits), outBgra.data(), ibW, ibH, gp)
+                : DeepGlowEngine::RenderSimulationBGRA(static_cast<const uint8_t*>(pSrcBits), outBgra.data(), ibW, ibH, gp);
+
+            SelectObject(hdcTmp, hOld);
+            DeleteObject(hBmp);
+            DeleteDC(hdcTmp);
+
+            if (ok) {
+                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                target->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(ibW), static_cast<UINT32>(ibH)),
+                    outBgra.data(), static_cast<UINT32>(ibW * 4), &bp, newItem->pBitmap.GetAddressOf());
+            }
+
+            if (!newItem->pBitmap) return nullptr;
+            s_mgrGlowCaches.push_back(newItem);
+            return newItem->pBitmap.Get();
+        }
+
         D2D1_SIZE_F rtSize = D2D1::SizeF(cacheW, cacheH);
 
         Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> pBaseRT;
@@ -702,27 +863,101 @@ void LyricsManager::Render(HWND hwnd) {
     D2D1_MATRIX_3X2_F windowMat = D2D1::Matrix3x2F::Scale(s_windowScale, s_windowScale, D2D1::Point2F(w / 2.0f, h / 2.0f));
     s_pRenderTarget->SetTransform(windowMat);
 
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pBgBrush, pTextBrush, pAccentBrush, pDisabledBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pBgBrush, pTextBrush, pDisabledBrush;
+    Microsoft::WRL::ComPtr<ID2D1Brush> pAccentBrush;
     s_pRenderTarget->CreateSolidColorBrush(s_bgColor, &pBgBrush);
     s_pRenderTarget->CreateSolidColorBrush(s_textColor, &pTextBrush);
-    s_pRenderTarget->CreateSolidColorBrush(s_currentAccentColor, &pAccentBrush);
     s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(s_textColor.r, s_textColor.g, s_textColor.b, 0.25f), &pDisabledBrush);
+
+    bool multiActive = false;
+    float multiRot = 0.0f;
+    float multiPhase = s_multiAccentPhase;
+    std::vector<D2D1_COLOR_F> multiCols;
+    {
+        std::lock_guard<std::mutex> lk(s_multiMtx);
+        multiActive = s_multiAccentEnabled && s_multiAccentCurrent.size() > 1;
+        multiRot = s_multiAccentRotation;
+        multiCols = s_multiAccentCurrent;
+    }
+
+    auto CreateMgrMultiAccentBrush = [&](float alpha, Microsoft::WRL::ComPtr<ID2D1Brush>& out) -> bool {
+        if (!multiActive || multiCols.size() < 2) return false;
+        int n = (int)multiCols.size();
+        float rad = multiRot * (3.1415926535f / 180.0f);
+        float dirX = std::cos(rad);
+        float dirY = std::sin(rad);
+        float cycleLen = 110.0f * (float)n;
+        float p = std::fmod(multiPhase, cycleLen);
+        if (p < 0.0f) p += cycleLen;
+
+        std::vector<D2D1_GRADIENT_STOP> stops;
+        stops.reserve(n + 1);
+        for (int i = 0; i < n; ++i) {
+            const auto& c = multiCols[i];
+            stops.push_back({ (float)i / (float)n, D2D1::ColorF(c.r, c.g, c.b, alpha) });
+        }
+        stops.push_back({ 1.0f, D2D1::ColorF(multiCols[0].r, multiCols[0].g, multiCols[0].b, alpha) });
+
+        Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stopCol;
+        if (SUCCEEDED(s_pRenderTarget->CreateGradientStopCollection(
+            stops.data(), (UINT32)stops.size(), D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_WRAP, &stopCol)) && stopCol) {
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(-dirX * p, -dirY * p),
+                D2D1::Point2F(dirX * (cycleLen - p), dirY * (cycleLen - p)));
+            Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> lgBrush;
+            if (SUCCEEDED(s_pRenderTarget->CreateLinearGradientBrush(lgp, stopCol.Get(), &lgBrush)) && lgBrush) {
+                out = lgBrush;
+                return true;
+            }
+        }
+        return false;
+        };
+
+    auto CreateAccentBrush = [&](float alpha, Microsoft::WRL::ComPtr<ID2D1Brush>& out) {
+        if (CreateMgrMultiAccentBrush(alpha, out)) return;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> sb;
+        s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, alpha), &sb);
+        out = sb;
+        };
+
+    CreateAccentBrush(1.0f, pAccentBrush);
 
     BYTE accR = static_cast<BYTE>(std::clamp(s_currentAccentColor.r * 255.0f, 0.0f, 255.0f));
     BYTE accG = static_cast<BYTE>(std::clamp(s_currentAccentColor.g * 255.0f, 0.0f, 255.0f));
     BYTE accB = static_cast<BYTE>(std::clamp(s_currentAccentColor.b * 255.0f, 0.0f, 255.0f));
 
     auto DrawSimpleBoxGlow = [&](const D2D1_RECT_F& rect, float radius, float intensity, D2D1_COLOR_F glowCol) {
-        if (intensity <= 0.01f) return;
+        if (intensity <= 0.01f || s_mgrGlowQuality == 0) return;
+        Microsoft::WRL::ComPtr<ID2D1Brush> multiBrush;
+        bool useMulti = CreateMgrMultiAccentBrush(1.0f, multiBrush);
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gBrush;
-        for (int i = 6; i >= 1; --i) {
-            float offset = (float)i * 1.5f;
+        bool isDeep = (s_mgrGlowQuality >= 2);
+        float satT = isDeep ? std::clamp(s_mgrGlowSaturation * 1.45f, 0.0f, 1.0f) : 1.0f;
+        D2D1_COLOR_F effCol = D2D1::ColorF(
+            1.0f + (glowCol.r - 1.0f) * satT,
+            1.0f + (glowCol.g - 1.0f) * satT,
+            1.0f + (glowCol.b - 1.0f) * satT,
+            glowCol.a);
+        int steps = isDeep ? 9 : 6;
+        for (int i = steps; i >= 1; --i) {
+            float offset = (float)i * (isDeep ? 1.6f : 1.5f);
             D2D1_ROUNDED_RECT gRect = D2D1::RoundedRect(
                 D2D1::RectF(rect.left - offset, rect.top - offset, rect.right + offset, rect.bottom + offset),
                 radius + offset, radius + offset);
-            float a = (7.0f - (float)i) * 0.025f * intensity;
-            s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(glowCol.r, glowCol.g, glowCol.b, a), &gBrush);
-            s_pRenderTarget->FillRoundedRectangle(&gRect, gBrush.Get());
+            float t = (float)i / (float)steps;
+            float a = isDeep ? (std::exp(-t * 2.55f) * 0.055f * intensity) : ((7.0f - (float)i) * 0.025f * intensity);
+            if (useMulti && multiBrush && satT > 0.02f) {
+                multiBrush->SetOpacity(a * satT);
+                s_pRenderTarget->FillRoundedRectangle(&gRect, multiBrush.Get());
+                if (isDeep && satT < 0.98f) {
+                    s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, a * (1.0f - satT)), &gBrush);
+                    s_pRenderTarget->FillRoundedRectangle(&gRect, gBrush.Get());
+                }
+            }
+            else {
+                s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(effCol.r, effCol.g, effCol.b, a), &gBrush);
+                s_pRenderTarget->FillRoundedRectangle(&gRect, gBrush.Get());
+            }
         }
         };
 
@@ -734,25 +969,45 @@ void LyricsManager::Render(HWND hwnd) {
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dimBrush;
         float dimAlpha = baseAlpha * (1.0f - glowIntensity * 0.65f);
         s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(s_textColor.r, s_textColor.g, s_textColor.b, dimAlpha), &dimBrush);
-        s_pRenderTarget->DrawTextW(text.c_str(), (UINT32)text.length(), font, &rect, dimBrush.Get());
+        s_pRenderTarget->DrawTextW(text.c_str(), (UINT32)text.length(), font, &rect, dimBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 
         if (glowIntensity > 0.01f) {
             float glowAlpha = std::clamp(baseAlpha * glowIntensity, 0.0f, 1.0f);
-            ID2D1Bitmap* pGlowBmp = GetOrCreateMgrDeepGlowBitmap(s_pRenderTarget.Get(), s_pDWriteFactory.Get(), text, font, rw, rh, accR, accG, accB);
-            if (pGlowBmp) {
+            if (s_mgrGlowQuality != 0) {
                 float pad = 48.0f;
                 D2D1_RECT_F destRect = D2D1::RectF(rect.left - pad, rect.top - pad, rect.left + rw + pad, rect.top + rh + pad);
-                s_pRenderTarget->DrawBitmap(pGlowBmp, destRect, glowAlpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (multiActive) {
+                    ID2D1Bitmap* pGlowBmp = GetOrCreateMgrDeepGlowBitmap(s_pD2DFactory.Get(), s_pRenderTarget.Get(), s_pDWriteFactory.Get(), text, font, rw, rh, 255, 255, 255, s_bgColor);
+                    Microsoft::WRL::ComPtr<ID2D1Brush> maskBrush;
+                    if (pGlowBmp && CreateMgrMultiAccentBrush(glowAlpha, maskBrush)) {
+                        s_pRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                        s_pRenderTarget->FillOpacityMask(pGlowBmp, maskBrush.Get(), D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &destRect);
+                        s_pRenderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                }
+                else {
+                    ID2D1Bitmap* pGlowBmp = GetOrCreateMgrDeepGlowBitmap(s_pD2DFactory.Get(), s_pRenderTarget.Get(), s_pDWriteFactory.Get(), text, font, rw, rh, accR, accG, accB, s_bgColor);
+                    if (pGlowBmp) {
+                        s_pRenderTarget->DrawBitmap(pGlowBmp, destRect, glowAlpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    }
+                }
             }
 
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brightWhiteBrush;
             s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, glowAlpha), &brightWhiteBrush);
-            s_pRenderTarget->DrawTextW(text.c_str(), (UINT32)text.length(), font, &rect, brightWhiteBrush.Get());
+            s_pRenderTarget->DrawTextW(text.c_str(), (UINT32)text.length(), font, &rect, brightWhiteBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
         }
         };
 
     D2D1_ROUNDED_RECT roundedWindow = D2D1::RoundedRect(D2D1::RectF(0, 0, (float)w, (float)h), 12.0f, 12.0f);
     s_pRenderTarget->FillRoundedRectangle(&roundedWindow, pBgBrush.Get());
+    if (multiActive) {
+        Microsoft::WRL::ComPtr<ID2D1Brush> rimBrush;
+        if (CreateMgrMultiAccentBrush(0.42f, rimBrush)) {
+            D2D1_ROUNDED_RECT rimRect = D2D1::RoundedRect(D2D1::RectF(0.75f, 0.75f, (float)w - 0.75f, (float)h - 0.75f), 11.5f, 11.5f);
+            s_pRenderTarget->DrawRoundedRectangle(&rimRect, rimBrush.Get(), 1.25f);
+        }
+    }
 
     float uiAlpha = s_isEditing ? 0.3f : 1.0f;
 
@@ -762,8 +1017,15 @@ void LyricsManager::Render(HWND hwnd) {
         float glowAmt = isActive ? (1.0f * uiAlpha) : 0.0f;
         DrawSimpleBoxGlow(rect, 4.0f, glowAmt * 0.7f, s_currentAccentColor);
 
-        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tBgBrush;
-        s_pRenderTarget->CreateSolidColorBrush(isActive ? D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, 0.22f * uiAlpha) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * uiAlpha), &tBgBrush);
+        Microsoft::WRL::ComPtr<ID2D1Brush> tBgBrush;
+        if (isActive) {
+            CreateAccentBrush(0.22f * uiAlpha, tBgBrush);
+        }
+        else {
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> sb;
+            s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * uiAlpha), &sb);
+            tBgBrush = sb;
+        }
         s_pRenderTarget->FillRoundedRectangle(&rRect, tBgBrush.Get());
         if (isActive) s_pRenderTarget->DrawRoundedRectangle(&rRect, pAccentBrush.Get(), 1.0f);
 
@@ -823,12 +1085,13 @@ void LyricsManager::Render(HWND hwnd) {
                 D2D1_RECT_F itemBox = D2D1::RectF(25.0f, y - 2.0f, listWidth, y + 42.0f);
                 DrawSimpleBoxGlow(itemBox, 6.0f, highlightRatio * s_listVisualAlpha * 0.65f, s_currentAccentColor);
 
-                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pItemBgBrush, pAccentLineBrush;
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pItemBgBrush;
+                Microsoft::WRL::ComPtr<ID2D1Brush> pAccentLineBrush;
                 s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * highlightRatio * s_listVisualAlpha), &pItemBgBrush);
                 D2D1_ROUNDED_RECT itemBgRect = D2D1::RoundedRect(itemBox, 6.0f, 6.0f);
                 s_pRenderTarget->FillRoundedRectangle(&itemBgRect, pItemBgBrush.Get());
 
-                s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, highlightRatio * s_listVisualAlpha), &pAccentLineBrush);
+                CreateAccentBrush(highlightRatio * s_listVisualAlpha, pAccentLineBrush);
                 s_pRenderTarget->DrawRoundedRectangle(&itemBgRect, pAccentLineBrush.Get(), 1.0f);
 
                 D2D1_ROUNDED_RECT lineRect = D2D1::RoundedRect(D2D1::RectF(25.0f, y + 8.0f, 28.5f, y + 32.0f), 1.5f, 1.5f);
@@ -866,8 +1129,8 @@ void LyricsManager::Render(HWND hwnd) {
             if (isSelected) {
                 DrawSimpleBoxGlow(rowRect, 4.0f, 0.7f * s_editModeAlpha, s_currentAccentColor);
                 D2D1_ROUNDED_RECT selR = D2D1::RoundedRect(rowRect, 4.0f, 4.0f);
-                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pSelBrush;
-                s_pRenderTarget->CreateSolidColorBrush(D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, 0.2f * s_editModeAlpha), &pSelBrush);
+                Microsoft::WRL::ComPtr<ID2D1Brush> pSelBrush;
+                CreateAccentBrush(0.2f * s_editModeAlpha, pSelBrush);
                 s_pRenderTarget->FillRoundedRectangle(&selR, pSelBrush.Get());
                 s_pRenderTarget->DrawRoundedRectangle(&selR, pAccentBrush.Get(), 1.0f);
             }
@@ -962,21 +1225,40 @@ void LyricsManager::Render(HWND hwnd) {
         if (effHover > 0.01f) {
             DrawSimpleBoxGlow(btn.rect, 6.0f, effHover, s_currentAccentColor);
 
-            D2D1_COLOR_F glowColor = D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, 0.14f * effHover);
-            if (!pBtnGlowBrush) s_pRenderTarget->CreateSolidColorBrush(glowColor, &pBtnGlowBrush);
-            else pBtnGlowBrush->SetColor(glowColor);
-            s_pRenderTarget->FillRoundedRectangle(&btnRect, pBtnGlowBrush.Get());
+            Microsoft::WRL::ComPtr<ID2D1Brush> multiBtnFill;
+            if (CreateMgrMultiAccentBrush(0.14f * effHover, multiBtnFill)) {
+                s_pRenderTarget->FillRoundedRectangle(&btnRect, multiBtnFill.Get());
+            }
+            else {
+                D2D1_COLOR_F glowColor = D2D1::ColorF(s_currentAccentColor.r, s_currentAccentColor.g, s_currentAccentColor.b, 0.14f * effHover);
+                if (!pBtnGlowBrush) s_pRenderTarget->CreateSolidColorBrush(glowColor, &pBtnGlowBrush);
+                else pBtnGlowBrush->SetColor(glowColor);
+                s_pRenderTarget->FillRoundedRectangle(&btnRect, pBtnGlowBrush.Get());
+            }
         }
 
-        D2D1_COLOR_F borderColor = D2D1::ColorF(
-            s_textColor.r + (s_currentAccentColor.r - s_textColor.r) * effHover,
-            s_textColor.g + (s_currentAccentColor.g - s_textColor.g) * effHover,
-            s_textColor.b + (s_currentAccentColor.b - s_textColor.b) * effHover,
-            (0.15f + 0.75f * effHover) * currentBtnAlpha
-        );
-        if (!pBtnBorderBrush) s_pRenderTarget->CreateSolidColorBrush(borderColor, &pBtnBorderBrush);
-        else pBtnBorderBrush->SetColor(borderColor);
-        s_pRenderTarget->DrawRoundedRectangle(&btnRect, pBtnBorderBrush.Get(), 1.0f);
+        if (multiActive && effHover > 0.01f) {
+            D2D1_COLOR_F baseBorderCol = D2D1::ColorF(s_textColor.r, s_textColor.g, s_textColor.b, 0.15f * (1.0f - effHover) * currentBtnAlpha);
+            if (!pBtnBorderBrush) s_pRenderTarget->CreateSolidColorBrush(baseBorderCol, &pBtnBorderBrush);
+            else pBtnBorderBrush->SetColor(baseBorderCol);
+            s_pRenderTarget->DrawRoundedRectangle(&btnRect, pBtnBorderBrush.Get(), 1.0f);
+
+            Microsoft::WRL::ComPtr<ID2D1Brush> multiBtnBorder;
+            if (CreateMgrMultiAccentBrush((0.15f + 0.75f * effHover) * currentBtnAlpha, multiBtnBorder)) {
+                s_pRenderTarget->DrawRoundedRectangle(&btnRect, multiBtnBorder.Get(), 1.0f);
+            }
+        }
+        else {
+            D2D1_COLOR_F borderColor = D2D1::ColorF(
+                s_textColor.r + (s_currentAccentColor.r - s_textColor.r) * effHover,
+                s_textColor.g + (s_currentAccentColor.g - s_textColor.g) * effHover,
+                s_textColor.b + (s_currentAccentColor.b - s_textColor.b) * effHover,
+                (0.15f + 0.75f * effHover) * currentBtnAlpha
+            );
+            if (!pBtnBorderBrush) s_pRenderTarget->CreateSolidColorBrush(borderColor, &pBtnBorderBrush);
+            else pBtnBorderBrush->SetColor(borderColor);
+            s_pRenderTarget->DrawRoundedRectangle(&btnRect, pBtnBorderBrush.Get(), 1.0f);
+        }
 
         if (btn.id == BTN_CLOSE) {
             D2D1_COLOR_F closeCol = D2D1::ColorF(
@@ -1020,6 +1302,9 @@ void LyricsManager::Render(HWND hwnd) {
             D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
             0.0f, 0.0f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_FEATURE_LEVEL_DEFAULT);
         s_pD2DFactory->CreateDCRenderTarget(&props, s_pRenderTarget.GetAddressOf());
+        if (s_pRenderTarget && s_pSmoothTextParams) {
+            s_pRenderTarget->SetTextRenderingParams(s_pSmoothTextParams.Get());
+        }
     }
 
     BYTE globalAlpha = static_cast<BYTE>(std::clamp(s_windowAlpha * 255.0f, 0.0f, 255.0f));
@@ -1053,6 +1338,45 @@ LRESULT CALLBACK LyricsManager::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         }
         else {
             s_currentAccentColor = s_targetAccentColor;
+        }
+
+        {
+            auto nowTp = std::chrono::steady_clock::now();
+            float realDt = std::chrono::duration<float>(nowTp - s_lastMultiTick).count();
+            s_lastMultiTick = nowTp;
+            realDt = std::clamp(realDt, 0.0f, 0.05f);
+
+            std::lock_guard<std::mutex> lk(s_multiMtx);
+            if (s_multiAccentTargets.empty()) {
+                s_multiAccentCurrent.clear();
+            }
+            else {
+                if (s_multiAccentCurrent.size() != s_multiAccentTargets.size()) {
+                    s_multiAccentCurrent = s_multiAccentTargets;
+                    needRender = true;
+                }
+                else {
+                    for (size_t i = 0; i < s_multiAccentTargets.size(); ++i) {
+                        float dr = s_multiAccentTargets[i].r - s_multiAccentCurrent[i].r;
+                        float dg = s_multiAccentTargets[i].g - s_multiAccentCurrent[i].g;
+                        float db = s_multiAccentTargets[i].b - s_multiAccentCurrent[i].b;
+                        if (std::abs(dr) > 0.001f || std::abs(dg) > 0.001f || std::abs(db) > 0.001f) {
+                            s_multiAccentCurrent[i].r += dr * 0.08f;
+                            s_multiAccentCurrent[i].g += dg * 0.08f;
+                            s_multiAccentCurrent[i].b += db * 0.08f;
+                            needRender = true;
+                        }
+                        else {
+                            s_multiAccentCurrent[i] = s_multiAccentTargets[i];
+                        }
+                    }
+                }
+            }
+            if (s_multiAccentEnabled && s_multiAccentCurrent.size() > 1) {
+                s_multiAccentPhase += 65.0f * realDt;
+                if (s_multiAccentPhase > 100000.0f) s_multiAccentPhase = std::fmod(s_multiAccentPhase, 110.0f * (float)s_multiAccentCurrent.size());
+                needRender = true;
+            }
         }
 
         float targetEditAlpha = s_isEditing ? 1.0f : 0.0f;
@@ -1337,10 +1661,32 @@ LRESULT CALLBACK LyricsManager::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     }
                 }
                 else if (btn.id == BTN_ADD_LINE) {
-                    int newTime = s_editLines.empty() ? 0 : s_editLines.back().timeMs + 3000;
-                    s_editLines.push_back({ newTime, L"New Line" });
-                    s_selectedEditLine = (int)s_editLines.size() - 1;
-                }
+                    if (s_editLines.empty()) {
+                        s_editLines.push_back({ 0, L"New Line" });
+                        s_selectedEditLine = 0;
+                    }
+                    else {
+                        int insertIdx = std::clamp(s_selectedEditLine, 0, (int)s_editLines.size());
+                        int newTime = 0;
+
+                        if (insertIdx == 0) {
+
+                            newTime = std::max(0, s_editLines[0].timeMs - 1000);
+                        }
+                        else if (insertIdx < (int)s_editLines.size()) {
+
+                            int prevTime = s_editLines[insertIdx - 1].timeMs;
+                            int currTime = s_editLines[insertIdx].timeMs;
+                            newTime = prevTime + (currTime - prevTime) / 2;
+                        }
+                        else {
+                            newTime = s_editLines.back().timeMs + 3000;
+                        }
+
+                        s_editLines.insert(s_editLines.begin() + insertIdx, { newTime, L"New Line" });
+                        s_selectedEditLine = insertIdx;
+                    }
+                    }
                 else if (btn.id == BTN_REMOVE_LINE) {
                     if (!s_editLines.empty() && s_selectedEditLine >= 0 && s_selectedEditLine < (int)s_editLines.size()) {
                         s_editLines.erase(s_editLines.begin() + s_selectedEditLine);
